@@ -28,6 +28,7 @@ class BoardController extends Controller
 
         $tasks = Task::query()
             ->with(['project', 'milestone', 'dependsOn'])
+            ->withMax('pendingHandoff as pending_handoff_id', 'id')
             ->when($filters['project_id'] ?? null, fn ($query, $projectId) => $query->where('project_id', $projectId))
             ->when($filters['milestone_id'] ?? null, fn ($query, $milestoneId) => $query->where('milestone_id', $milestoneId))
             ->when($filters['assignee'] ?? null, fn ($query, $assignee) => $query->where('assignee', $assignee))

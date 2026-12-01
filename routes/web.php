@@ -5,6 +5,7 @@ use App\Http\Controllers\MilestoneController;
 use App\Http\Controllers\ProjectController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\TaskController;
+use App\Http\Controllers\TaskHandoffReviewController;
 use Illuminate\Support\Facades\Route;
 
 Route::view('/', 'app')->name('home');
@@ -19,5 +20,8 @@ Route::prefix('api/v1')->name('api.')->group(function (): void {
         Route::apiResource('projects', ProjectController::class)->only(['store', 'update', 'destroy']);
         Route::apiResource('milestones', MilestoneController::class)->only(['store', 'update', 'destroy']);
         Route::apiResource('tasks', TaskController::class);
+        Route::post('tasks/{task}/handoffs/{handoff}/review', TaskHandoffReviewController::class)
+            ->scopeBindings()
+            ->name('tasks.handoffs.review');
     });
 });

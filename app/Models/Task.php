@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Validation\ValidationException;
 
 class Task extends Model
@@ -95,5 +96,20 @@ class Task extends Model
     public function dependentTasks(): HasMany
     {
         return $this->hasMany(self::class, 'depends_on_task_id');
+    }
+
+    public function handoffs(): HasMany
+    {
+        return $this->hasMany(TaskHandoff::class)->latest('id');
+    }
+
+    public function pendingHandoff(): HasOne
+    {
+        return $this->hasOne(TaskHandoff::class)->where('outcome', TaskHandoff::Pending);
+    }
+
+    public function loadDetails(): static
+    {
+        return $this->load(['project', 'milestone', 'dependsOn', 'handoffs']);
     }
 }

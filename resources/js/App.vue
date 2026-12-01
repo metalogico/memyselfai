@@ -4,6 +4,7 @@ import Icon from './components/Icon.vue';
 import MiniCalendar from './components/MiniCalendar.vue';
 import TaskCard from './components/TaskCard.vue';
 import TaskDependencySelect from './components/TaskDependencySelect.vue';
+import TaskHandoffs from './components/TaskHandoffs.vue';
 import AppSelect from './components/AppSelect.vue';
 import { assignees } from './assignees';
 import { readWorkspaceState, workspaceUrl } from './workspaceState';
@@ -39,16 +40,19 @@ const searchShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'C
 const board = ref({ tasks: [], projects: [], milestones: [], calendar: { days: [], total: 0 } });
 const dragStatus = ref('');
 const dragDay = ref('');
-const draggedTaskId = ref(null);
+const draggedTask = ref(null);
 const dialog = ref(null);
 const modalType = ref('task');
 const editingId = ref(null);
 const form = reactive({});
 const formDependency = ref(null);
+const handoffs = ref([]);
+const pendingHandoffId = ref(null);
+const reviewFeedback = ref('');
 const initialFormSnapshot = ref('');
-const openingDependency = ref(false);
+const openingTask = ref(false);
 const modalOpen = ref(false);
-let latestDependencyNavigation = 0;
+let latestTaskNavigation = 0;
 let latestBoardRequest = 0;
 let workspaceLoaded = false;
 let restoringHistory = false;
@@ -115,6 +119,7 @@ const selectedMilestone = computed(() =>
 const formMilestones = computed(() =>
     board.value.milestones.filter((milestone) => milestone.project_id === Number(form.project_id)),
 );
+const formChanged = computed(() => formSnapshot() !== initialFormSnapshot.value);
 const milestoneFilterOptions = computed(() => [
     { value: '', label: 'All milestones' },
     ...visibleMilestones.value.map((item) => ({ value: String(item.id), label: item.name })),
@@ -179,7 +184,7 @@ async function api(path, method = 'GET', data) {
         const message = result.errors
             ? Object.values(result.errors).flat().join(' ')
             : result.message || 'Something went wrong. Please try again.';
-        throw new Error(message);
+        throw Object.assign(new Error(message), { status: response.status });
     }
 
     if (result.csrf_token) {
@@ -222,6 +227,12 @@ async function loadBoard() {
 
 async function refresh() {
     await loadBoard();
+}
+
+function refreshOnFocus() {
+    if (authenticated.value && workspaceLoaded && !saving.value && !draggedTask.value) {
+        refresh();
+    }
 }
 
 function syncWorkspaceUrl(replace = false) {
@@ -320,8 +331,8 @@ function initialForm(type) {
 }
 
 async function openModal(type, item = null, initial = {}) {
-    latestDependencyNavigation++;
-    openingDependency.value = false;
+    latestTaskNavigation++;
+    openingTask.value = false;
     modalType.value = type;
     editingId.value = item?.id || null;
     formError.value = '';
@@ -338,6 +349,9 @@ async function openModal(type, item = null, initial = {}) {
     }
     Object.assign(form, initial);
     formDependency.value = item?.depends_on || null;
+    handoffs.value = item?.handoffs ?? [];
+    pendingHandoffId.value = item?.pending_handoff_id ?? null;
+    reviewFeedback.value = '';
     initialFormSnapshot.value = formSnapshot();
 
     await nextTick();
@@ -367,26 +381,27 @@ async function fetchDependencyTasks(projectId) {
     return result.data;
 }
 
-async function openTaskDependency(taskId) {
-    if (saving.value || openingDependency.value) {
+async function openExistingTask(taskId) {
+    if (saving.value) {
         return;
     }
-    const request = ++latestDependencyNavigation;
-    openingDependency.value = true;
+    const request = ++latestTaskNavigation;
+    openingTask.value = true;
     formError.value = '';
+    error.value = '';
 
     try {
         const result = await api(`tasks/${taskId}`);
-        if (request !== latestDependencyNavigation) {
+        if (request !== latestTaskNavigation) {
             return;
         }
-        if (dialog.value.open && formSnapshot() !== initialFormSnapshot.value
+        if (dialog.value.open && (formChanged.value || reviewFeedback.value.trim())
             && !confirm('Discard unsaved changes and open the prerequisite task?')) {
             return;
         }
         await openModal('task', result.data);
     } catch (cause) {
-        if (request === latestDependencyNavigation) {
+        if (request === latestTaskNavigation) {
             if (dialog.value.open) {
                 formError.value = cause.message;
             } else {
@@ -394,8 +409,8 @@ async function openTaskDependency(taskId) {
             }
         }
     } finally {
-        if (request === latestDependencyNavigation) {
-            openingDependency.value = false;
+        if (request === latestTaskNavigation) {
+            openingTask.value = false;
         }
     }
 }
@@ -406,8 +421,9 @@ function handleDialogClose() {
     }
     modalOpen.value = false;
     formError.value = '';
-    latestDependencyNavigation++;
-    openingDependency.value = false;
+    reviewFeedback.value = '';
+    latestTaskNavigation++;
+    openingTask.value = false;
 }
 
 function closeModal() {
@@ -422,6 +438,9 @@ function closeOnBackdrop(event) {
 }
 
 async function saveForm() {
+    if (saving.value || openingTask.value) {
+        return;
+    }
     saving.value = true;
     formError.value = '';
 
@@ -434,6 +453,10 @@ async function saveForm() {
             payload.milestone_id = Number(payload.milestone_id) || null;
             payload.depends_on_task_id = Number(payload.depends_on_task_id) || null;
             payload.due_date ||= null;
+            if (pendingHandoffId.value) {
+                delete payload.status;
+                delete payload.assignee;
+            }
         }
 
         const resource = resourcesByType[modalType.value];
@@ -450,6 +473,58 @@ async function saveForm() {
         formError.value = cause.message;
     } finally {
         saving.value = false;
+    }
+}
+
+function reviewHandoff(taskId, handoffId, decision, feedback) {
+    return api(`tasks/${taskId}/handoffs/${handoffId}/review`, 'POST', {
+        decision,
+        ...(decision === 'request_changes' ? { feedback } : {}),
+    });
+}
+
+async function reviewFromModal(decision) {
+    if (saving.value || openingTask.value || formChanged.value || !pendingHandoffId.value) {
+        return;
+    }
+    const taskId = editingId.value;
+    const handoffId = pendingHandoffId.value;
+    const navigation = latestTaskNavigation;
+    const feedback = reviewFeedback.value.trim();
+    saving.value = true;
+    formError.value = '';
+
+    try {
+        const result = await reviewHandoff(taskId, handoffId, decision, feedback);
+        if (navigation === latestTaskNavigation) {
+            await openModal('task', result.data);
+        }
+    } catch (cause) {
+        if (navigation !== latestTaskNavigation) {
+            return;
+        }
+        if (cause.status === 409) {
+            await openExistingTaskAfterConflict(taskId, navigation, cause.message);
+        } else {
+            formError.value = cause.message;
+        }
+    } finally {
+        await refresh();
+        saving.value = false;
+    }
+}
+
+async function openExistingTaskAfterConflict(taskId, navigation, message) {
+    try {
+        const result = await api(`tasks/${taskId}`);
+        if (navigation === latestTaskNavigation) {
+            await openModal('task', result.data);
+            formError.value = message;
+        }
+    } catch (cause) {
+        if (navigation === latestTaskNavigation) {
+            formError.value = cause.message;
+        }
     }
 }
 
@@ -484,7 +559,11 @@ async function moveTask(task, status) {
     error.value = '';
 
     try {
-        await api(`tasks/${task.id}`, 'PATCH', { status });
+        if (task.pending_handoff_id) {
+            await reviewHandoff(task.id, task.pending_handoff_id, 'approve');
+        } else {
+            await api(`tasks/${task.id}`, 'PATCH', { status });
+        }
         await refresh();
     } catch (cause) {
         error.value = cause.message;
@@ -493,29 +572,47 @@ async function moveTask(task, status) {
 }
 
 function startDrag(event, task) {
-    draggedTaskId.value = task.id;
+    draggedTask.value = task;
     event.dataTransfer.setData('text/plain', String(task.id));
     event.dataTransfer.effectAllowed = 'move';
 }
 
 function endDrag() {
-    draggedTaskId.value = null;
+    draggedTask.value = null;
     dragStatus.value = '';
     dragDay.value = '';
 }
 
-async function dropTask(event, status) {
+function taskFromDrop(event) {
     const taskId = Number(event.dataTransfer.getData('text/plain'));
-    const task = board.value.tasks.find((task) => task.id === taskId && task.id === draggedTaskId.value);
+    return draggedTask.value?.id === taskId ? draggedTask.value : null;
+}
+
+function canDropTask(task, status) {
+    return task && task.status !== status && (!task.pending_handoff_id || status === 'done');
+}
+
+function dragOverStatus(event, status) {
+    if (canDropTask(draggedTask.value, status)) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        dragStatus.value = status;
+    } else {
+        dragStatus.value = '';
+    }
+}
+
+async function dropTask(event, status) {
+    const task = taskFromDrop(event);
     endDrag();
 
-    if (task && task.status !== status) {
+    if (canDropTask(task, status)) {
         await moveTask(task, status);
     }
 }
 
 function dragOverDay(event, cell) {
-    if (cell.inMonth && draggedTaskId.value !== null) {
+    if (cell.inMonth && draggedTask.value) {
         event.preventDefault();
         event.dataTransfer.dropEffect = 'move';
         dragDay.value = cell.key;
@@ -523,8 +620,7 @@ function dragOverDay(event, cell) {
 }
 
 async function dropOnDay(event, cell) {
-    const taskId = Number(event.dataTransfer.getData('text/plain'));
-    const task = board.value.tasks.find((task) => task.id === taskId && task.id === draggedTaskId.value);
+    const task = taskFromDrop(event);
     const payload = calendarDropPayload(task, cell.key, month.value);
     endDrag();
     if (!payload) {
@@ -560,6 +656,7 @@ watch(workspace, () => {
 onMounted(async () => {
     window.addEventListener('popstate', restoreWorkspace);
     window.addEventListener('keydown', handleSearchShortcut);
+    window.addEventListener('focus', refreshOnFocus);
     try {
         const session = await api('session');
         authenticated.value = session.authenticated;
@@ -579,6 +676,7 @@ onMounted(async () => {
 onUnmounted(() => {
     window.removeEventListener('popstate', restoreWorkspace);
     window.removeEventListener('keydown', handleSearchShortcut);
+    window.removeEventListener('focus', refreshOnFocus);
 });
 </script>
 
@@ -1057,7 +1155,7 @@ onUnmounted(() => {
                                 dragStatus === status.key,
                         }"
                         :aria-label="status.name"
-                        @dragover.prevent="dragStatus = status.key"
+                        @dragover="dragOverStatus($event, status.key)"
                         @dragleave.self="dragStatus = ''"
                         @drop.prevent="dropTask($event, status.key)"
                     >
@@ -1088,8 +1186,8 @@ onUnmounted(() => {
                                 v-for="task in tasksByStatus[status.key]"
                                 :key="task.id"
                                 :task="task"
-                                @open="openModal('task', $event)"
-                                @open-dependency="openTaskDependency"
+                                @open="openExistingTask($event.id)"
+                                @open-dependency="openExistingTask"
                                 @drag="startDrag"
                                 @dragend="endDrag"
                             />
@@ -1223,7 +1321,7 @@ onUnmounted(() => {
                             <button
                                 v-for="task in extendedDays[cell.key]?.tasks || []"
                                 :key="task.id"
-                                @click="openModal('task', task)"
+                                @click="openExistingTask(task.id)"
                                 draggable="true"
                                 @dragstart="startDrag($event, task)"
                                 @dragend="endDrag"
@@ -1336,9 +1434,9 @@ onUnmounted(() => {
                         :task-id="editingId"
                         :selected-task="formDependency"
                         :fetch-tasks="fetchDependencyTasks"
-                        :disabled="saving || openingDependency"
+                        :disabled="saving || openingTask"
                         @select="formDependency = $event"
-                        @open="openTaskDependency"
+                        @open="openExistingTask"
                     />
                     <label v-if="modalType === 'task'" class="form-description flex min-h-0 min-w-0 flex-col max-sm:col-span-full">
                         <span class="label">Description</span>
@@ -1372,14 +1470,24 @@ onUnmounted(() => {
                             </label>
                             <label class="min-w-0">
                                 <span class="label">Status</span>
-                                <AppSelect v-model="form.status" :options="statusOptions" aria-label="Status" />
+                                <AppSelect v-model="form.status" :options="statusOptions" :disabled="!!pendingHandoffId || saving" aria-label="Status" />
                             </label>
                             <label class="min-w-0">
                                 <span class="label">Assigned to</span>
-                                <AppSelect v-model="form.assignee" :options="assigneeOptions" aria-label="Assigned to" />
+                                <AppSelect v-model="form.assignee" :options="assigneeOptions" :disabled="!!pendingHandoffId || saving" aria-label="Assigned to" />
                             </label>
                         </template>
                     </div>
+                    <TaskHandoffs
+                        v-if="modalType === 'task' && handoffs.length"
+                        v-model:feedback="reviewFeedback"
+                        class="col-span-full"
+                        :handoffs="handoffs"
+                        :pending-id="pendingHandoffId"
+                        :disabled="saving || openingTask"
+                        :has-task-edits="formChanged"
+                        @review="reviewFromModal"
+                    />
                     <p v-if="modalType === 'milestone'" class="text-[11px] leading-5 text-stone-400">
                         Milestone and task due dates are independent.
                     </p>
@@ -1435,7 +1543,7 @@ onUnmounted(() => {
                     v-if="editingId"
                     type="button"
                     class="icon-button text-red-700!"
-                    :disabled="saving"
+                    :disabled="saving || openingTask"
                     aria-label="Delete"
                     @click="deleteItem"
                 >
@@ -1456,7 +1564,7 @@ onUnmounted(() => {
                     </button>
                     <button
                         class="btn btn-primary"
-                        :disabled="saving"
+                        :disabled="saving || openingTask"
                     >
                         {{ saving ? 'Saving…' : 'Save' }}
                     </button>

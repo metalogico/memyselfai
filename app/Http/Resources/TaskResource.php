@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Models\TaskHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -27,6 +28,13 @@ class TaskResource extends JsonResource
                 'name' => $this->milestone->name,
                 'due_date' => $this->milestone->due_date?->toDateString(),
             ] : null),
+            'pending_handoff_id' => $this->whenLoaded('handoffs',
+                fn () => $this->handoffs->firstWhere('outcome', TaskHandoff::Pending)?->id,
+                $this->whenHas('pending_handoff_id'),
+            ),
+            'handoffs' => $this->whenLoaded('handoffs',
+                fn () => TaskHandoffResource::collection($this->handoffs)->resolve($request),
+            ),
         ];
     }
 }

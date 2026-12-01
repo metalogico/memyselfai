@@ -65,17 +65,23 @@ defineEmits(['open', 'drag', 'open-dependency']);
                 />
                 {{ formatDate(task.due_date) }}
             </span>
-            <span
-                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
-                :class="
-                    task.assignee === 'agent'
-                        ? 'bg-emerald-50 text-emerald-800'
-                        : 'bg-stone-100 text-stone-500'
-                "
-                :aria-label="`Assigned to ${assignees[task.assignee]}`"
-            >
-                {{ assignees[task.assignee] }}
-            </span>
+            <div class="flex flex-wrap items-center gap-1">
+                <span
+                    v-if="task.pending_handoff_id"
+                    class="rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-800"
+                >Agent handoff</span>
+                <span
+                    class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="
+                        task.assignee === 'agent'
+                            ? 'bg-emerald-50 text-emerald-800'
+                            : 'bg-stone-100 text-stone-500'
+                    "
+                    :aria-label="`Assigned to ${assignees[task.assignee]}`"
+                >
+                    {{ assignees[task.assignee] }}
+                </span>
+            </div>
         </div>
     </article>
 </template>

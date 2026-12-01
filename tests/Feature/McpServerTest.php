@@ -91,11 +91,11 @@ it('does not allow the MCP token to authenticate browser data endpoints', functi
     $this->assertDatabaseCount('milestones', 0);
 })->with([
     ['GET', 'board'], ['POST', 'projects'], ['PATCH', 'projects/1'], ['DELETE', 'projects/1'],
-    ['POST', 'tasks'], ['PATCH', 'tasks/1'], ['DELETE', 'tasks/1'],
+    ['POST', 'tasks'], ['PATCH', 'tasks/1'], ['DELETE', 'tasks/1'], ['POST', 'tasks/1/handoffs/1/review'],
     ['POST', 'milestones'], ['PATCH', 'milestones/1'], ['DELETE', 'milestones/1'],
 ]);
 
-it('initializes and discovers only the nine permitted tools over HTTP', function (): void {
+it('initializes and discovers only the ten permitted tools over HTTP', function (): void {
     mcpRpc('initialize', [
         'protocolVersion' => '2025-11-25', 'capabilities' => (object) [],
         'clientInfo' => ['name' => 'Me, Myself and AI test client', 'version' => '1.0.0'],
@@ -104,10 +104,10 @@ it('initializes and discovers only the nine permitted tools over HTTP', function
     mcpRpc('server/discover', modern: true)->assertOk()
         ->assertJsonPath('result.supportedVersions.0', '2026-07-28');
 
-    $tools = mcpRpc('tools/list')->assertOk()->assertJsonCount(9, 'result.tools')->json('result.tools');
+    $tools = mcpRpc('tools/list')->assertOk()->assertJsonCount(10, 'result.tools')->json('result.tools');
     expect(array_column($tools, 'name'))->toEqualCanonicalizing([
         'get_context', 'list_projects', 'list_tasks', 'get_task', 'list_milestones',
-        'create_task', 'update_task', 'create_milestone', 'update_milestone',
+        'create_task', 'update_task', 'create_milestone', 'update_milestone', 'submit_task_handoff',
     ]);
     foreach ($tools as $tool) {
         expect($tool['inputSchema']['additionalProperties'])->toBeFalse();
@@ -435,6 +435,173 @@ it('does not expose project writes or task and milestone deletion', function (st
     $this->assertDatabaseCount('tasks', 1);
     $this->assertDatabaseCount('milestones', 1);
 })->with(['create_project', 'update_project', 'delete_project', 'delete_task', 'delete_milestone']);
+
+describe('task handoffs', function (): void {
+    beforeEach(function (): void {
+        config(['memyselfai.username' => 'owner', 'memyselfai.password_hash' => Hash::make('personal-password')]);
+        $this->withSession(['personal_access' => app(PersonalAccess::class)->fingerprint()]);
+    });
+
+    it('passes a task between the agent and owner and keeps every delivery and its review', function (): void {
+        $task = Task::factory()->create([
+            'assignee' => 'agent', 'status' => 'in_progress', 'description' => 'Implement the new endpoint.',
+            'due_date' => '2026-12-05',
+        ]);
+        $taskUrl = '/api/v1/tasks/'.$task->id;
+
+        $firstId = mcpCall('submit_task_handoff', [
+            'task_id' => $task->id, 'summary' => 'Implemented the endpoint.', 'url' => 'https://example.com/pull/42',
+        ])->assertOk()->assertJsonPath('result.isError', false)
+            ->assertJsonPath('result.structuredContent.data.status', 'in_review')
+            ->assertJsonPath('result.structuredContent.data.assignee', 'me')
+            ->json('result.structuredContent.data.pending_handoff_id');
+        $firstReviewUrl = $taskUrl.'/handoffs/'.$firstId.'/review';
+
+        $this->getJson($taskUrl)->assertOk()
+            ->assertJsonPath('data.description', 'Implement the new endpoint.')
+            ->assertJsonPath('data.handoffs.0.id', $firstId)
+            ->assertJsonPath('data.handoffs.0.summary', 'Implemented the endpoint.')
+            ->assertJsonPath('data.handoffs.0.url', 'https://example.com/pull/42')
+            ->assertJsonPath('data.handoffs.0.outcome', 'pending')
+            ->assertJsonPath('data.handoffs.0.reviewed_at', null)
+            ->assertJsonStructure(['data' => ['handoffs' => [['submitted_at']]]]);
+        $this->getJson('/api/v1/board?month=2026-12&assignee=me')->assertOk()
+            ->assertJsonPath('tasks.0.pending_handoff_id', $firstId)
+            ->assertJsonPath('calendar.days.0.tasks.0.pending_handoff_id', $firstId)
+            ->assertJsonMissingPath('tasks.0.handoffs')
+            ->assertJsonMissingPath('calendar.days.0.tasks.0.handoffs');
+        $this->getJson('/api/v1/board?month=2026-12&assignee=agent')->assertOk()->assertJsonCount(0, 'tasks');
+
+        $this->postJson($firstReviewUrl, ['decision' => 'request_changes', 'feedback' => 'Add the error response.'])
+            ->assertOk()->assertJsonPath('data.status', 'in_progress')
+            ->assertJsonPath('data.assignee', 'agent')->assertJsonPath('data.pending_handoff_id', null);
+        mcpCall('get_task', ['task_id' => $task->id])->assertOk()
+            ->assertJsonPath('result.structuredContent.data.handoffs.0.outcome', 'changes_requested')
+            ->assertJsonPath('result.structuredContent.data.handoffs.0.feedback', 'Add the error response.');
+
+        $secondId = mcpCall('submit_task_handoff', ['task_id' => $task->id, 'summary' => 'Added the error response.'])
+            ->assertOk()->assertJsonPath('result.isError', false)
+            ->json('result.structuredContent.data.pending_handoff_id');
+
+        $this->postJson($firstReviewUrl, ['decision' => 'approve'])->assertConflict();
+        $secondReviewUrl = $taskUrl.'/handoffs/'.$secondId.'/review';
+        $this->postJson($secondReviewUrl, ['decision' => 'approve'])->assertOk()
+            ->assertJsonPath('data.status', 'done')
+            ->assertJsonPath('data.assignee', 'me')
+            ->assertJsonPath('data.pending_handoff_id', null)
+            ->assertJsonCount(2, 'data.handoffs')
+            ->assertJsonPath('data.handoffs.0.id', $secondId)
+            ->assertJsonPath('data.handoffs.0.outcome', 'approved')
+            ->assertJsonPath('data.handoffs.0.url', null)
+            ->assertJsonPath('data.handoffs.1.id', $firstId)
+            ->assertJsonPath('data.handoffs.1.outcome', 'changes_requested');
+        $this->postJson($secondReviewUrl, ['decision' => 'approve'])->assertConflict();
+
+        $this->assertDatabaseHas('tasks', [
+            'id' => $task->id, 'assignee' => 'me', 'status' => 'done',
+            'description' => 'Implement the new endpoint.', 'due_date' => '2026-12-05',
+        ]);
+        $this->assertDatabaseCount('task_handoffs', 2);
+    });
+
+    it('rejects duplicate submissions and generic state changes while the owner is reviewing', function (): void {
+        $task = Task::factory()->create(['assignee' => 'agent', 'status' => 'in_progress']);
+        $taskUrl = '/api/v1/tasks/'.$task->id;
+        $delivery = ['task_id' => $task->id, 'summary' => 'The result.'];
+        $handoffId = mcpCall('submit_task_handoff', $delivery)->assertOk()
+            ->assertJsonPath('result.isError', false)->json('result.structuredContent.data.pending_handoff_id');
+
+        mcpCall('submit_task_handoff', $delivery)->assertOk()->assertJsonPath('result.isError', true);
+        mcpCall('update_task', ['task_id' => $task->id, 'status' => 'done'])->assertOk()
+            ->assertJsonPath('result.isError', true);
+        mcpCall('update_task', ['task_id' => $task->id, 'assignee' => 'agent'])->assertOk()
+            ->assertJsonPath('result.isError', true);
+        $this->patchJson($taskUrl, ['status' => 'done', 'name' => 'Do not persist this update'])
+            ->assertUnprocessable()->assertInvalid(['handoff' => 'Review the pending handoff']);
+        $this->patchJson($taskUrl, ['assignee' => 'agent'])->assertUnprocessable()->assertInvalid('handoff');
+        $this->patchJson($taskUrl, ['due_date' => '2026-12-07'])->assertOk()
+            ->assertJsonPath('data.due_date', '2026-12-07');
+        mcpCall('update_task', ['task_id' => $task->id, 'priority' => 'high'])->assertOk()
+            ->assertJsonPath('result.isError', false);
+
+        $this->getJson($taskUrl)->assertOk()->assertJsonPath('data.pending_handoff_id', $handoffId);
+        $this->assertDatabaseHas('tasks', [
+            'id' => $task->id, 'assignee' => 'me', 'status' => 'in_review', 'name' => $task->name,
+            'due_date' => '2026-12-07', 'priority' => 'high',
+        ]);
+        $this->assertDatabaseCount('task_handoffs', 1);
+    });
+
+    it('returns 422 for an invalid review and 404 for a delivery belonging to another task', function (): void {
+        $task = Task::factory()->create(['assignee' => 'agent']);
+        $other = Task::factory()->create();
+        $handoffId = mcpCall('submit_task_handoff', ['task_id' => $task->id, 'summary' => 'Ready for review.'])
+            ->assertOk()->assertJsonPath('result.isError', false)->json('result.structuredContent.data.pending_handoff_id');
+        $review = '/api/v1/tasks/'.$task->id.'/handoffs/'.$handoffId.'/review';
+
+        $this->postJson($review, ['decision' => 'request_changes', 'feedback' => ' '])
+            ->assertUnprocessable()->assertInvalid('feedback');
+        $this->postJson($review, ['decision' => 'request_changes', 'feedback' => str_repeat('a', 20001)])
+            ->assertUnprocessable()->assertInvalid('feedback');
+        $this->postJson($review, ['decision' => 'skip'])->assertUnprocessable()->assertInvalid('decision');
+        $this->postJson('/api/v1/tasks/'.$other->id.'/handoffs/'.$handoffId.'/review', ['decision' => 'approve'])
+            ->assertNotFound();
+
+        $this->getJson('/api/v1/tasks/'.$task->id)->assertOk()
+            ->assertJsonPath('data.pending_handoff_id', $handoffId)->assertJsonPath('data.handoffs.0.outcome', 'pending');
+        $this->assertDatabaseHas('tasks', ['id' => $task->id, 'assignee' => 'me', 'status' => 'in_review']);
+    });
+
+    it('preserves ordinary state changes for tasks moved manually into review', function (): void {
+        $task = Task::factory()->create(['status' => 'in_review', 'assignee' => 'me']);
+
+        $this->getJson('/api/v1/tasks/'.$task->id)->assertOk()
+            ->assertJsonPath('data.pending_handoff_id', null)->assertJsonCount(0, 'data.handoffs');
+        $this->patchJson('/api/v1/tasks/'.$task->id, ['assignee' => 'agent', 'status' => 'done'])
+            ->assertOk()->assertJsonPath('data.status', 'done')->assertJsonPath('data.assignee', 'agent');
+        $this->assertDatabaseCount('task_handoffs', 0);
+    });
+
+    it('removes a deleted task’s delivery history', function (): void {
+        $task = Task::factory()->create(['assignee' => 'agent']);
+        mcpCall('submit_task_handoff', ['task_id' => $task->id, 'summary' => 'The result.'])
+            ->assertOk()->assertJsonPath('result.isError', false);
+
+        $this->deleteJson('/api/v1/tasks/'.$task->id)->assertNoContent();
+
+        $this->assertModelMissing($task);
+        $this->assertDatabaseCount('task_handoffs', 0);
+    });
+});
+
+it('rejects handoffs for tasks not eligible for agent submission', function (string $assignee, string $status): void {
+    $task = Task::factory()->create(['assignee' => $assignee, 'status' => $status]);
+
+    mcpCall('submit_task_handoff', ['task_id' => $task->id, 'summary' => 'The result.'])
+        ->assertOk()->assertJsonPath('result.isError', true);
+
+    $this->assertDatabaseHas('tasks', ['id' => $task->id, 'assignee' => $assignee, 'status' => $status]);
+    $this->assertDatabaseCount('task_handoffs', 0);
+})->with([
+    'assigned to the owner' => ['me', 'todo'],
+    'already done' => ['agent', 'done'],
+]);
+
+it('rejects invalid handoff arguments without transferring the task', function (array $arguments): void {
+    $task = Task::factory()->create(['assignee' => 'agent', 'status' => 'in_progress']);
+
+    mcpCall('submit_task_handoff', ['task_id' => $task->id] + $arguments)
+        ->assertOk()->assertJsonPath('result.isError', true);
+
+    $this->assertDatabaseHas('tasks', ['id' => $task->id, 'assignee' => 'agent', 'status' => 'in_progress']);
+    $this->assertDatabaseCount('task_handoffs', 0);
+})->with([
+    'missing summary' => [[]],
+    'blank summary' => [['summary' => ' ']],
+    'overlong summary' => [['summary' => str_repeat('a', 20001)]],
+    'non-web URL' => [['summary' => 'The result.', 'url' => 'file:///tmp/result.txt']],
+    'unknown argument' => [['summary' => 'The result.', 'status' => 'done']],
+]);
 
 it('generates independent random bearer tokens directly in env format', function (): void {
     $tokens = [];

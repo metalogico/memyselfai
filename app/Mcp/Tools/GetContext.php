@@ -32,7 +32,7 @@ class GetContext extends MeMyselfAiTool
             'priorities' => Task::PRIORITIES,
             'permissions' => [
                 'projects' => ['read'],
-                'tasks' => ['read', 'create', 'update'],
+                'tasks' => ['read', 'create', 'update', 'submit_handoff'],
                 'milestones' => ['read', 'create', 'update'],
                 'task_update_fields' => ['name', 'description', 'priority', 'status', 'assignee', 'due_date', 'depends_on_task_id'],
                 'milestone_update_fields' => ['name', 'due_date'],

@@ -116,6 +116,7 @@ The application uses `Europe/Rome`. The interface uses English dates with a Mond
 4. Select a project to filter the board and compact calendar. Click the compact calendar or **Full month** to open the monthly view. It starts on all projects and has an independent filter; returning to the board preserves the board's project selection.
 5. Create and edit milestones from the sidebar or **Milestones…** menu. A milestone belongs to one project. Changing its date does not change task dates; deleting it keeps its tasks.
 6. Use **Assigned to** in the task form to choose **Me** or **Agent**. New tasks default to Me, including when the Agent filter is active. Agent represents an AI agent; assignment does not start an automated execution.
+7. When an agent submits a handoff, the task moves to **Me** in **In review**. Open the task to read the result, approve it or request changes with feedback. Dragging its card to **Done** also records approval. Requesting changes returns the task to **Agent** in **In progress**. The task detail shows all deliveries and review outcomes.
 
 The **Assigned to: All / Me / Agent** filter applies to the board, compact calendar and full monthly calendar together, including their task counts and heatmap. It starts on All for each session. Project totals in the sidebar always include all assignees. The full calendar's project filter remains independent of the board.
 
@@ -159,10 +160,11 @@ Use the URL reachable from the agent's machine; its `localhost` may differ from 
 | `get_context` | Current app date, timezone, Monday-to-Sunday week, allowed values and permissions |
 | `list_projects` | Existing project names, IDs, colors and task counts |
 | `list_tasks` | Task search with combinable filters |
-| `get_task` | Full details of one task |
+| `get_task` | Full details of one task, including handoff history and review feedback |
 | `list_milestones` | Milestones, optionally filtered by project and due-date range |
 | `create_task` | Add a task to an existing project and optional milestone |
 | `update_task` | Edit a task, change status or assignee, or reschedule it |
+| `submit_task_handoff` | Deliver an open Agent task to Me for review with `task_id`, `summary` and an optional HTTP(S) `url` |
 | `create_milestone` | Add a milestone to an existing project |
 | `update_milestone` | Edit a milestone's name or due date |
 
@@ -171,6 +173,8 @@ Use the URL reachable from the agent's machine; its `localhost` may differ from 
 Date boundaries are inclusive `YYYY-MM-DD` calendar dates in the app timezone. The agent calls `get_context` to interpret requests such as “What must I do today?”, “What must you do today?” or “Show high-priority tasks this week in project X”. In the user's requests, **I/me** means the human (`me`), and **you/the agent** means `agent`. No fixed daily report is imposed: the agent combines filters for the question being asked.
 
 All list tools accept `page` and `per_page` (default 50, maximum 100) and return `data` plus `pagination` with `page`, `per_page`, `total`, `last_page` and `next_page`. The agent must follow `next_page` to retrieve all results. Tasks are ordered by due date and ID, with undated tasks last.
+
+For a pending handoff, the owner uses the web app to approve or request changes. When the task returns to Agent, call `get_task` to read the review feedback before resubmitting.
 
 The token allows reading all projects and reading, creating and updating both human and agent tasks and milestones. **It cannot create, edit or delete projects, delete tasks or milestones, or move an existing task between projects or milestones.** Task updates accept only `name`, `description`, `priority`, `status`, `assignee` and `due_date`; set `description` or `due_date` to `null` to clear it. Milestone updates accept only `name` and `due_date`, and cannot change their project or task dates. Unknown arguments are rejected. Assignment to an agent does not start automated work.
 
